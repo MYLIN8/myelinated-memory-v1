@@ -31,6 +31,8 @@ describes, which is what the "M6 pure" benchmark arm measures.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from copy import copy
 import hashlib
 import json
 import math
@@ -1137,10 +1139,28 @@ class MyelinatedMemory:
             "memories": [asdict(m) for m in self.memories.values()],
         }
 
+    @staticmethod
+    def _validate_record(mem: Memory, target: str, index: int) -> None:
+        numbers = (mem.created, mem.last_access, mem.score, mem.score_at)
+        try:
+            finite = all(type(n) in (int, float) and math.isfinite(n) for n in numbers)
+        except OverflowError:
+            finite = False
+        if (not isinstance(mem.id, str) or not mem.id.strip()
+                or not isinstance(mem.content, str) or not mem.content.strip()
+                or not isinstance(mem.summary, str) or not isinstance(mem.category, str)
+                or type(mem.protected) is not bool or type(mem.retired) is not bool
+                or type(mem.access_count) is not int or mem.access_count < 0
+                or (mem.superseded_by is not None and not isinstance(mem.superseded_by, str))
+                or not finite):
+            raise ValueError("store %s has malformed fields at index %d" % (target, index))
+
     def save(self, path: Optional[str] = None) -> str:
         target = self._owned_path(path, saving=True)
         if not target:
             return ""
+        for index, mem in enumerate(self.memories.values()):
+            self._validate_record(mem, target, index)
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
@@ -1158,7 +1178,18 @@ class MyelinatedMemory:
         return target
 
     def load(self, path: Optional[str] = None) -> int:
+        adopting = not self.path and path is not None
         target = self._owned_path(path)
+        try:
+            return self._load_store(target)
+        except Exception:
+            if adopting:
+                self._lock.close()
+                self._lock = None
+                self._path = ""
+            raise
+
+    def _load_store(self, target: str) -> int:
         if not target or not os.path.exists(target):
             return 0
         with open(target, "r", encoding="utf-8") as handle:
@@ -1182,7 +1213,7 @@ class MyelinatedMemory:
         # AttributeError/TypeError traceback and exit 1 - the opposite of the clean
         # ``error: ...`` line and exit 2 that SECURITY.md promises for a corrupt
         # store. Every shape error is now a ValueError, like the schema errors above.
-        raw_memories = payload.get("memories", [])
+        raw_memories = payload.get("memories")
         if not isinstance(raw_memories, list):
             raise ValueError(
                 "store %s has a malformed memories section: expected a list, got %s"
@@ -1190,6 +1221,7 @@ class MyelinatedMemory:
         # Parse and validate the whole file before touching live state, so a
         # malformed entry cannot leave the engine half-loaded.
         parsed: List[Memory] = []
+        seen = set()
         for index, raw in enumerate(raw_memories):
             if not isinstance(raw, dict):
                 raise ValueError(
@@ -1202,6 +1234,10 @@ class MyelinatedMemory:
                     "store %s has a malformed memory at index %d: missing %s"
                     % (target, index, ", ".join(missing)))
             mem = Memory(**known)
+            self._validate_record(mem, target, index)
+            if mem.id in seen:
+                raise ValueError("store %s has a duplicate memory id at index %d" % (target, index))
+            seen.add(mem.id)
             if not mem.summary:
                 mem.summary = make_summary(mem.content)
             if not mem.score_at:
@@ -1211,6 +1247,28 @@ class MyelinatedMemory:
             mem.tier = tier_for(mem.score, mem.protected)
             parsed.append(mem)
 
+        self._restore_records(parsed)
+        return len(self.memories)
+
+    @contextmanager
+    def saved_update(self):
+        """Commit one file-backed operation or roll back its in-process changes."""
+        if not self.path:
+            yield
+            return
+        # Memory fields are immutable scalars. Derived indexes can be rebuilt
+        # on the exceptional path without duplicating them for every write.
+        records = [copy(mem) for mem in self.memories.values()]
+        touched = self._touched.copy()
+        try:
+            yield
+            self.save()
+        except Exception:
+            self._restore_records(records)
+            self._touched = touched
+            raise
+
+    def _restore_records(self, parsed: List[Memory]) -> None:
         self.memories = {}
         self._tok = {}
         self._sketch_cache = {}
@@ -1221,7 +1279,6 @@ class MyelinatedMemory:
         for mem in parsed:
             self.memories[mem.id] = mem
             self._index_insert(mem)
-        return len(self.memories)
 
     def stats(self) -> Dict:
         """Tier distribution and mean strength, derived at the current clock.

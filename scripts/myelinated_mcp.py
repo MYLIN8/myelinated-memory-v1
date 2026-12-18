@@ -215,7 +215,11 @@ class McpServer:
             if field in ("content", "id", "supersedes", "superseded_by") and not value.strip():
                 return self._error(msg_id, -32602, "%s must not be empty" % field)
         try:
-            result = self._dispatch(name, args)
+            if name in ("memory_recall", "memory_stats"):
+                result = self._dispatch(name, args)
+            else:
+                with self.engine.saved_update():
+                    result = self._dispatch(name, args)
         except Exception as exc:
             # Any tool failure is an isError result. This is a long-running
             # server: one hostile argument (TypeError from int(None), OSError
@@ -242,7 +246,6 @@ class McpServer:
                 protected=args.get("protected", False),
                 supersedes=args.get("supersedes"),
             )
-            engine.save()
             return {"id": memory_id}
         if name in ("memory_access", "memory_retire", "memory_pin"):
             memory_id = args.get("id")
@@ -254,7 +257,6 @@ class McpServer:
                 ok = engine.retire(memory_id, superseded_by=args.get("superseded_by"))
             else:
                 ok = engine.pin(memory_id)
-            engine.save()
             return {"ok": bool(ok), "id": memory_id}
         if name == "memory_recall":
             result = engine.recall(
@@ -272,7 +274,6 @@ class McpServer:
             }
         if name == "memory_refresh":
             report = engine.refresh(max_entries=args.get("max_entries", 0))
-            engine.save()
             return report
         if name == "memory_stats":
             return engine.stats()

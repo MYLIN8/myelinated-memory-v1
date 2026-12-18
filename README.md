@@ -3,6 +3,11 @@
 > **A Hebbian retrieval-strength memory engine for LLM Agents.**
 
 > [!IMPORTANT]
+> **Current retrieval default (M15)** uses indexed BM25. On the 209-query
+> benchmark it retrieved evidence for 191 questions, up from 187 with cosine.
+> The offline answer score stayed at 114/209. See the [ranking and scale
+> report](docs/RANKING.md) for latency, trade-offs and reproduction commands.
+>
 > **5.5.0 safety changes:** identical text alone is deduplicated; distinct facts
 > require explicit `supersedes` to replace one another. A file-backed engine
 > exclusively owns its local store until `close()`/context exit; competing
@@ -13,7 +18,7 @@
 > store fails validation, preserve the file and inspect the reported record
 > before retrying. See the [reliability review and plan](docs/RELIABILITY.md).
 >
-> **Benchmark provenance:** the numerical tables below and `benchmarks/RESULTS.md`
+> **Benchmark provenance:** the historical tables below and `benchmarks/RESULTS.md`
 > remain the historical 5.4.0 record. They do not establish the performance of
 > the new default. M6–M13 retain the historical configuration; M14 isolates the
 > conservative identity change. See [repair verification](docs/REPAIR-VERIFICATION.md)
@@ -68,7 +73,7 @@ All ten check suites are offline, free and run in seconds ([§4](#4-how-it-is-te
 
 *   **Zero infrastructure, and it stays that way.** One Python file, standard library only, no vector database, no embedding API, no service to run; the store is a single readable JSON file with a schema version and a migration path. A vector database is a service you have to operate and pay for — this is a file you can diff. You still need an answering model and a session hook that calls `refresh` and `access`.
 *   **A budget that gets spent where it pays.** Full text, then a summary, then a 64-character gist, allocated by expected value per character, so a cheap summary can outrank an expensive full text. Measured in the committed report: **1293 characters per evidence hit against a flat FIFO store's 1742 and a recency cache's 2253**, and slightly below the strongest semantic baseline's 1310 — the one place this engine beats BM25 outright.
-*   **Retrieval that competes with a semantic index.** The engine's own TF-IDF cosine ranker reaches **0.895 evidence-hit rate**, level with the strongest baseline on this benchmark, and raises the public LoCoMo tier from 0.433 to **0.683**. It is deterministic and local: no model call, no embedding round-trip, no drift between runs.
+*   **Indexed retrieval.** M15 ranks by lexical relevance, breaks ties by strength and keeps pinned memories first. [See the paired results](docs/RANKING.md).
 *   **Store semantics the others simply do not have.** With an explicit `retire`/`--supersedes` signal stale facts leak **0.000**, a *correction* is stored rather than absorbed into the old wording (D13/D14), `pin` holds a memory at full score against decay, pruning and crowding-out, and categories give each kind of fact its own decay rate.
 *   **Conservative identity on write and refresh.** Identical text after outer trimming collapses; different wording remains distinct. Historical approximate-collapse probe results apply only to the legacy controls.
 *   **It ships its own benchmark and reports its own losses**, including the criterion its own hero arm fails. The failures on this page are here on purpose: the fastest way to lose trust in a memory layer is to find its limits after you have already committed to it.
@@ -174,7 +179,7 @@ The specification said the Archived tier should render an *opaque id stub*. Roun
 
 `recall(budget=2200, query=None)` returns a context string filled to a character budget. Three capabilities are independent switches, because the benchmark has to attribute any improvement to one named change:
 
-* **Query-aware ranking** (`similarity=True`) — when a question is supplied, a TF-IDF cosine similarity (`log((n+1)/(c+1)) + 1` weighting) is blended with the score:
+* **Query-aware ranking** (`similarity=True`) — when a question is supplied, indexed BM25 supplies the lexical score. Pass `bm25=False` to the Python constructor for the previous TF-IDF cosine ranking. Both use the same strength formula.
   `value = similarity + PRIOR_WEIGHT × score` (**`PRIOR_WEIGHT = 0.0`** since round 5, was 0.35; see [§5.1](#51-one-sweep-has-been-measured)). With no question, recall is score-only — exactly as originally specified.
 * **Value-per-character packing** (`knapsack=True`) — instead of walking the priority order and taking each memory at the highest detail that fits, it builds every `(memory, detail)` pair, values it at `value × DETAIL_VALUE[detail]` (`full 1.0`, `summary 0.55`, `gist 0.25`) and greedily takes the best expected value per character. A cheap summary can therefore outrank an expensive full text.
 * **Supersession** (`stale_retirement=True`) — retired memories are excluded before ranking.

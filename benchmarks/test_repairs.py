@@ -21,6 +21,73 @@ from myelinated_mcp import McpServer
 
 
 class RepairTests(unittest.TestCase):
+    def test_failed_mcp_write_does_not_leak_into_next_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "store.json")
+            with MyelinatedMemory(path=path) as engine:
+                old = engine.add("Original")
+                engine.save()
+                before = engine.to_dict()
+                server = McpServer(engine)
+
+                def add(**args):
+                    return server.handle_message({"jsonrpc": "2.0", "id": 1,
+                        "method": "tools/call", "params": {
+                            "name": "memory_add", "arguments": args}})["result"]
+
+                with patch("os.replace", side_effect=OSError("disk full")):
+                    self.assertTrue(add(content="Rejected", supersedes=old)["isError"])
+                self.assertEqual(engine.to_dict(), before)
+                self.assertEqual(engine.add("Original"), old)
+                self.assertFalse(add(content="Later")["isError"])
+            with MyelinatedMemory(path=path) as restored:
+                self.assertFalse(restored.get(old).retired)
+                self.assertEqual({m.content for m in restored.all()}, {"Original", "Later"})
+
+    def test_failed_adoption_cannot_overwrite_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            path.write_text("{broken", encoding="utf-8")
+            with MyelinatedMemory(in_memory=True) as engine:
+                engine.add("Local")
+                with self.assertRaises(ValueError):
+                    engine.load(str(path))
+                self.assertEqual(engine.save(), "")
+                self.assertEqual(path.read_text(encoding="utf-8"), "{broken")
+                self.assertEqual(engine.size(), 1)
+                path.write_text('{"memories":[]}', encoding="utf-8")
+                with MyelinatedMemory(path=str(path)):
+                    pass
+
+    def test_invalid_save_keeps_readable_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            with MyelinatedMemory(path=str(path)) as engine:
+                key = engine.add("Original")
+                engine.save()
+                before = path.read_bytes()
+                engine.get(key).score = float("inf")
+                with self.assertRaises(ValueError):
+                    engine.save()
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_invalid_rows_preserve_live_indexes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.json"
+            with MyelinatedMemory(path=str(path)) as engine:
+                old = engine.add("Original")
+                row = {"id": "x", "content": "New"}
+                for change in [{}, {"id": []}, {"content": 42}, {"score": float("nan")},
+                               {"protected": "false"}, {"access_count": -1},
+                               {"summary": []}, {"last_access": True}]:
+                    with self.subTest(change=change):
+                        path.write_text(json.dumps({"memories": [row, {**row, "id": "y" if change else "x", **change}]}),
+                                        encoding="utf-8")
+                        with self.assertRaises(ValueError):
+                            engine.load()
+                        self.assertEqual(engine.add("Original"), old)
+                        self.assertEqual(engine.size(), 1)
+
     def test_distinct_text_survives_refresh_and_persistence(self):
         pairs = [
             ("Alice paid Bob.", "Bob paid Alice."),

@@ -21,6 +21,81 @@ from myelinated_mcp import McpServer
 
 
 class RepairTests(unittest.TestCase):
+    def test_sparse_fallback_matches_exhaustive_after_mutation_and_ties(self):
+        engine = MyelinatedMemory(in_memory=True, recall_pool=7)
+        for i in range(100):
+            engine.add("record tag%d" % i, memory_id=str(i), now=i,
+                       category="general" if i % 2 else "preference")
+
+        def check():
+            for now in (120, 0, 1e20):
+                for query in ("tag1", "absent", "record"):
+                    short = engine.candidate_pool(query, now=now)
+                    engine.recall_pool = 0
+                    full = engine.candidate_pool(query, now=now)
+                    engine.recall_pool = 7
+                    self.assertEqual(short, full[:7])
+
+        check()
+        engine.pin("5")
+        engine.access("6", now=110)
+        engine.retire("99")
+        engine.add("newest record", now=115)
+        check()
+        engine.refresh(now=120)
+        check()
+
+    def test_bm25_pool_matches_full_sort_and_tracks_pins(self):
+        for prior in (0.0, 0.35):
+            engine = MyelinatedMemory(in_memory=True, recall_pool=4, prior_weight=prior)
+            for i in range(25):
+                engine.add("match project %d" % i, memory_id=str(i), now=i)
+            pin = engine.add("unrelated", now=0)
+            engine.pin(pin)
+            engine.access("7", now=50)
+            for query in ("match", "project 7", "absent"):
+                bounded = engine.candidate_pool(query, now=100)
+                engine.recall_pool = 0
+                exhaustive = engine.candidate_pool(query, now=100)
+                engine.recall_pool = 4
+                self.assertEqual(bounded, exhaustive[:4])
+                self.assertEqual(bounded[0], pin)
+            engine.retire(pin)
+            self.assertNotIn(pin, engine.candidate_pool("match", now=100))
+
+    def test_bm25_retire_prune_reload_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "store.json")
+            with MyelinatedMemory(path=path) as engine:
+                old = engine.add("obsolete value")
+                keep = engine.add("current value", protected=True)
+                engine.retire(old)
+                engine.retire(old)
+                engine.add("temporary record")
+                engine.refresh(max_entries=1, now=engine.clock() + 1000 * 86400)
+                engine.save()
+                self.assertEqual(set(engine._postings), {"current", "value"})
+                with self.assertRaises(OSError), engine.saved_update():
+                    engine.add("rejected write", supersedes=keep)
+                    raise OSError("cancel")
+                self.assertEqual(engine._total_words, 2)
+                self.assertEqual(engine._pinned, {keep})
+                self.assertEqual(set(engine._postings), {"current", "value"})
+            with MyelinatedMemory(path=path) as engine:
+                self.assertEqual(engine.candidate_pool("current"), [keep])
+                self.assertEqual(engine._total_words, 2)
+
+    def test_bm25_negation_and_function_word_fallback(self):
+        engine = MyelinatedMemory(in_memory=True)
+        yes = engine.add("Deploy is allowed")
+        no = engine.add("Deploy is not allowed")
+        other = engine.add("Access is restricted")
+        ranked = engine.candidate_pool("Deploy is not allowed")
+        self.assertEqual(ranked, [no, yes, other])
+        self.assertIn(other, engine.recall(query="Deploy is allowed").used_ids)
+        self.assertEqual(engine._bm25_scores("unknown"), {})
+        self.assertEqual(len(engine._bm25_scores("is")), 3)
+
     def test_failed_mcp_write_does_not_leak_into_next_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "store.json")
@@ -333,11 +408,16 @@ class RepairTests(unittest.TestCase):
         arms = {a.name: a for a in build_arms()}
         m11 = arms["M11 myelinated +lexical ranking"]
         m14 = arms["M14 myelinated +exact identity"]
+        m15 = arms["M15 myelinated +indexed BM25"]
+        self.assertTrue(m15.engine.bm25)
+        self.assertTrue(m15.engine.exact_identity)
+        self.assertFalse(m14.engine.bm25)
         self.assertFalse(m11.engine.exact_identity)
         self.assertTrue(m14.engine.exact_identity)
         for name in ("use_similarity", "use_knapsack", "stale_retirement", "reinforcement",
                      "use_auto_supersede", "prior_weight", "recall_pool"):
             self.assertEqual(getattr(m11, name), getattr(m14, name))
+            self.assertEqual(getattr(m14, name), getattr(m15, name))
 
 
 if __name__ == "__main__":

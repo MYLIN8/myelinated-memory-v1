@@ -873,13 +873,13 @@ def build_notes(include_network: bool) -> List[str]:
         "budget win to its allocator rather than its store (round-4 design 4).",
         "The engine arms are not one configuration. M6-M13 retain historical identity; "
         "M6-M10 and M12 retain LEGACY_PRIOR_WEIGHT = 0.35. M11 uses PRIOR_WEIGHT = 0.0. "
-        "M14 is M11 with conservative exact-text identity, the 5.5.0 application default. "
+        "M14 retains 5.5.0 exact identity and cosine ranking. M15 uses indexed BM25. "
         "The pre-registered hero remains M10; it has not been swapped after observing results.",
         "In legacy arms only, supersession fires on an inferred update as well as on an explicit retire: a "
         "memory at Jaccard >= 0.90 whose value words changed (different token set) is "
         "stored and the superseded entry is retired, with no signal from the caller. "
         "That is a capability change, reported as one (BM-002), and it is why the "
-        "decay-only leak column can move. M14 does not infer updates; use explicit supersession.",
+        "decay-only leak column can move. M14 and M15 do not infer updates; use explicit supersession.",
         "The decision rule is version 3, and every change in it is a repair of the "
         "same class of bug: an unmeasured criterion reports NOT MEASURED instead of a "
         "phantom FAIL, the scale latency criterion reports INFORMATIONAL instead of a "

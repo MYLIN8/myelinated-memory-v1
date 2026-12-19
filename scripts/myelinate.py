@@ -18,6 +18,7 @@ benchmark can argue with it rather than with an unstated guess.
 Capabilities that are opt-in via the constructor, because the benchmark must be
 able to attribute any improvement to a named change:
 
+    bm25=True         indexed BM25 ranking (False selects TF-IDF cosine)
     similarity=True   blend query similarity into recall ranking   (R1)
     knapsack=True     pack the budget by expected value per char   (R4/R7)
     stale_retirement=True   honour supersede/retire                (R5)
@@ -31,8 +32,6 @@ describes, which is what the "M6 pure" benchmark arm measures.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-from copy import copy
 import hashlib
 import json
 import math
@@ -42,6 +41,9 @@ import sys
 import tempfile
 import time
 import zlib
+from collections import Counter
+from contextlib import contextmanager
+from copy import copy
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -164,6 +166,10 @@ INDEX_STOPWORDS = frozenset(
     me my no not of on or our she that the their them then there these they this to was
     we were what when which who will with you your""".split()
 )
+
+
+# Negation can distinguish otherwise identical facts.
+QUERY_STOPWORDS = INDEX_STOPWORDS - {"no", "not"}
 
 
 def now_seconds() -> float:
@@ -308,6 +314,7 @@ class MyelinatedMemory:
         auto_supersede: bool = True,
         *,
         exact_identity: bool = True,
+        bm25: bool = True,
         prior_weight: Optional[float] = None,
         max_candidates: Optional[int] = None,
         max_postings_scan: Optional[int] = None,
@@ -330,6 +337,11 @@ class MyelinatedMemory:
         # Historical benchmark arms opt out explicitly; application defaults
         # never infer fact identity or replacement from token overlap.
         self.exact_identity = exact_identity
+        self.bm25 = bm25
+        self._postings: Dict[str, Dict[str, int]] = {}
+        self._lengths: Dict[str, int] = {}
+        self._pinned: set = set()
+        self._total_words = 0
 
         # Recall parameters, resolvable per instance. These were module constants,
         # so attributing a ranking change to the constant it varies meant editing
@@ -354,6 +366,7 @@ class MyelinatedMemory:
         # Memories added or accessed since the last refresh.
         self._touched: set = set()
         # TF-IDF state for query similarity; rebuilt lazily when the store moves.
+        self._strength_groups = None
         self._sim_dirty = True
         self._idf: Dict[str, float] = {}
         self._dvec: Dict[str, Dict[str, float]] = {}
@@ -381,6 +394,7 @@ class MyelinatedMemory:
 
     def realize(self, mem: "Memory", now: float) -> float:
         """Fold the accrued decay into ``mem.score``. Idempotent at a fixed ``now``."""
+        self._strength_groups = None
         mem.score = self.strength(mem, now)
         mem.score_at = now
         return mem.score
@@ -391,7 +405,10 @@ class MyelinatedMemory:
         Every mutator goes through here, which is why ``retire()`` can no longer
         leave a stale TF-IDF index behind (D9 / W0.7).
         """
+        if self.bm25 and mem.protected and not mem.retired:
+            self._pinned.add(mem.id)
         self._touched.add(mem.id)
+        self._strength_groups = None
         self._sim_dirty = True
 
     # ------------------------------------------------------------------ util
@@ -435,17 +452,72 @@ class MyelinatedMemory:
 
     # --------------------------------------------------------------- indexing
     def _index_insert(self, mem: Memory) -> None:
-        self._tok[mem.id] = frozenset(_tokens(mem.content))
-        # The sketch must be built from the SAME token set the lookup uses, or
-        # inserted memories and probed memories land in different buckets.
-        sketch = self._sketch_for_content(mem.content)
-        self._sketch_cache[mem.id] = sketch
         self._norm[self._identity_key(mem.content)] = mem.id
-        for key in self._bands(sketch):
-            self._sketch_index.setdefault(key, []).append(mem.id)
+        if not self.exact_identity or self._sketch_index:
+            self._index_sketch(mem)
+        if self.bm25 and not mem.retired:
+            if mem.protected:
+                self._pinned.add(mem.id)
+            words = _WORD_RE.findall(mem.content.lower())
+            self._lengths[mem.id] = len(words)
+            self._total_words += len(words)
+            for token, count in Counter(words).items():
+                self._postings.setdefault(token, {})[mem.id] = count
+        self._strength_groups = None
         self._sim_dirty = True
 
+    def _index_sketch(self, mem: Memory) -> None:
+        sketch = self._sketch_for_content(mem.content)
+        self._sketch_cache[mem.id] = sketch
+        for key in self._bands(sketch):
+            self._sketch_index.setdefault(key, []).append(mem.id)
+
+    def _drop_postings(self, mem: Memory) -> None:
+        if mem.id not in self._lengths:
+            return
+        self._pinned.discard(mem.id)
+        self._total_words -= self._lengths.pop(mem.id)
+        for token in _tokens(mem.content):
+            ids = self._postings[token]
+            del ids[mem.id]
+            if not ids:
+                del self._postings[token]
+
+    def _bm25_scores(self, query: str) -> Dict[str, float]:
+        """Sparse BM25, scaled by query weight for the character packer."""
+        n = len(self._lengths)
+        if not self._total_words:
+            return {}
+        known = {t for t in _tokens(query) if t in self._postings}
+        terms = sorted(known - QUERY_STOPWORDS or known,
+                       key=lambda t: (len(self._postings[t]), t))[:QUERY_TERM_LIMIT]
+        scores: Dict[str, float] = {}
+        total = 0.0
+        # k1 = 1.2, b = 0.25: a detailed note should not lose to a
+        # short fragment merely because it includes more context.
+        factor = 0.3 * n / self._total_words
+        for token in terms:
+            posting = self._postings[token]
+            weight = math.log((n + 1) / (len(posting) + 0.5))
+            total += weight
+            for mid, count in posting.items():
+                value = weight * count * 2.2 / (count + 0.9 + factor * self._lengths[mid])
+                scores[mid] = scores.get(mid, 0.0) + value
+        # Function words can be the only overlap with a supporting note.
+        # Fill spare slots below every direct match, without scanning common
+        # postings when the candidate pool is already full.
+        if terms and (not self.recall_pool or len(scores) < self.recall_pool):
+            fallback = sorted(known.difference(terms) & QUERY_STOPWORDS,
+                              key=lambda t: (len(self._postings[t]), t))
+            floor = min(scores.values()) * 0.01
+            for token in fallback[:QUERY_TERM_LIMIT - len(terms)]:
+                for mid in self._postings[token]:
+                    scores.setdefault(mid, floor)
+        return {mid: score / total for mid, score in scores.items()}
+
+
     def _index_remove(self, mem: Memory) -> None:
+        self._drop_postings(mem)
         self._touched.discard(mem.id)
         sketch = self._sketch_cache.pop(mem.id, None)
         self._tok.pop(mem.id, None)
@@ -458,6 +530,7 @@ class MyelinatedMemory:
                 ids.remove(mem.id)
                 if not ids:
                     del self._sketch_index[key]
+        self._strength_groups = None
         self._sim_dirty = True
 
     def _rank_by_shared_keys(
@@ -506,6 +579,9 @@ class MyelinatedMemory:
         as in ``_rank_by_shared_keys``.
         """
         cap = self.max_candidates if limit is None else limit
+        if self.exact_identity and not self._sketch_index:
+            for mem in self.memories.values():
+                self._index_sketch(mem)
         return self._rank_by_shared_keys(sketch, self._sketch_index, self.max_postings_scan, cap)
 
     def _find_duplicate(self, content: str) -> Optional[Memory]:
@@ -671,6 +747,7 @@ class MyelinatedMemory:
         mem = self.memories.get(memory_id)
         if mem is None:
             return False
+        self._drop_postings(mem)
         mem.retired = True
         if superseded_by:
             mem.superseded_by = superseded_by
@@ -972,6 +1049,43 @@ class MyelinatedMemory:
                             chars=spent, budget=budget, similarity_used=sims is not None,
                             knapsack_used=True)
 
+    def _fallback_ids(self, now: float, limit: int, matches: Dict[str, float]):
+        """Shortlist possible top-strength fillers for a sparse lexical query.
+
+        Within a group of equal score and decay rate, later timestamps can
+        only increase strength. Keep at least a full pool per group plus all
+        pins. If a boundary ties (including underflow), use the full store
+        so the ID tiebreak remains exact. Cache order, never decayed scores.
+        """
+        if len(self._lengths) <= 2 * limit:
+            return self._lengths.keys()
+        if self._strength_groups is None:
+            groups = {}
+            for mid in self._lengths:
+                mem = self.memories[mid]
+                if mem.protected:
+                    continue
+                key = (decay_rate(mem.category), mem.score)
+                groups.setdefault(key, []).append(mid)
+                # Avoid indexing highly heterogeneous scores.
+                if mem.score < 0 or len(groups) > 64:
+                    groups = {}
+                    break
+            for group in groups.values():
+                group.sort(key=lambda i: self.memories[i].score_at, reverse=True)
+            self._strength_groups = list(groups.values())
+        if not self._strength_groups:
+            return self._lengths.keys()
+        ids = self._pinned.union(matches)
+        for group in self._strength_groups:
+            if len(group) > limit:
+                last = self.memories[group[limit - 1]]
+                following = self.memories[group[limit]]
+                if self.strength(last, now) <= self.strength(following, now):
+                    return self._lengths.keys()
+            ids.update(group[:limit])
+        return ids
+
     def _ordered_candidates(self, query: Optional[str], now: float,
                             want_similarity: bool) -> Tuple[List[Memory],
                                                             Optional[Dict[str, float]],
@@ -982,6 +1096,27 @@ class MyelinatedMemory:
         probe measures is the pool recall actually used and the two can never
         drift apart - the D9 lesson (one ``_touch`` funnel) applied to the ranker.
         """
+        if query and want_similarity and self.bm25:
+            sims = self._bm25_scores(query)
+            # Keep all ties at the pool boundary for strength ordering.
+            # Include every pin, even without a match.
+            limit = self.recall_pool
+            if limit and not self.prior_weight and len(sims) >= limit:
+                cutoff = sorted(sims.values(), reverse=True)[limit - 1]
+                ids = self._pinned.union(i for i, score in sims.items() if score >= cutoff)
+            elif limit and not self.prior_weight:
+                ids = self._fallback_ids(now, limit, sims)
+            else:
+                ids = self._lengths.keys()
+            current = {i: self.strength(self.memories[i], now) for i in ids}
+
+            def rank(i):
+                return (i not in self._pinned,
+                        -(sims.get(i, 0.0) + self.prior_weight * current[i]), -current[i], i)
+
+            best = sorted(ids, key=rank)[:limit or None]
+            return [self.memories[i] for i in best], sims, current
+
         live = [m for m in self.memories.values() if not m.retired]
         # Strength is a pure function of (score, score_at, category, now), so a query
         # ranks and packs the current value instead of whatever the last refresh left
@@ -1016,9 +1151,8 @@ class MyelinatedMemory:
         and ranked or packed it too low" (a ranking or allocation loss) - two
         failures that the recall metrics alone cannot tell apart.
 
-        It mutates nothing: no score, no tier, no index, no counters. The only
-        thing it can do is rebuild the lazily-cached TF-IDF state, which
-        ``similarity_scores`` would rebuild on the next query anyway.
+        It leaves memory records unchanged. Like recall it can populate
+        the fallback ordering cache or the legacy cosine index.
         """
         now = self.clock() if now is None else now
         pool, _sims, _current = self._ordered_candidates(query, now, self.similarity)
@@ -1038,8 +1172,8 @@ class MyelinatedMemory:
         the engine. The CLI's ``--force-similarity``/``--no-similarity`` map to it.
         """
         now = self.clock() if now is None else now
-        live = [m for m in self.memories.values() if not m.retired]
-        excluded = len(self.memories) - len(live)
+        excluded = (len(self.memories) - len(self._lengths) if self.bm25 else
+                    sum(m.retired for m in self.memories.values()))
         want_similarity: Optional[bool]
         if force_similarity is not None:
             want_similarity = force_similarity
@@ -1274,7 +1408,12 @@ class MyelinatedMemory:
         self._sketch_cache = {}
         self._norm = {}
         self._sketch_index = {}
+        self._postings.clear()
+        self._lengths.clear()
+        self._pinned.clear()
+        self._total_words = 0
         self._touched = set()
+        self._strength_groups = None
         self._sim_dirty = True
         for mem in parsed:
             self.memories[mem.id] = mem

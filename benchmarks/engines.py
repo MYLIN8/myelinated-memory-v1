@@ -739,7 +739,7 @@ class MyelinatedArm(TimedArm):
                  max_candidates: Optional[int] = None,
                  max_postings_scan: Optional[int] = None,
                  recall_pool: Optional[int] = None,
-                 exact_identity: bool = False) -> None:
+                 exact_identity: bool = False, bm25: bool = False) -> None:
         self.arm_name = name
         self.use_similarity = similarity
         self.use_knapsack = knapsack
@@ -753,7 +753,8 @@ class MyelinatedArm(TimedArm):
         self.max_candidates = max_candidates
         self.max_postings_scan = max_postings_scan
         self.recall_pool = recall_pool
-        # Preserve published M6-M13 controls; only M14 opts into the repair.
+        # Preserve published M6-M13 controls; M14 and M15 use conservative identity.
+        self.bm25 = bm25
         self.exact_identity = exact_identity
         self.supports_retirement = stale_retirement
         self.supports_reinforcement = reinforcement
@@ -774,7 +775,7 @@ class MyelinatedArm(TimedArm):
             max_candidates=self.max_candidates,
             max_postings_scan=self.max_postings_scan,
             recall_pool=self.recall_pool,
-            exact_identity=self.exact_identity,
+            exact_identity=self.exact_identity, bm25=self.bm25,
         )
 
     def _add(self, content, *, memory_id=None, category="general", protected=False, now=0.0) -> str:
@@ -877,6 +878,8 @@ def build_arms(include_network: bool = False) -> List[Arm]:
         # R13: exactly M11 with conservative identity. Keep negative results.
         MyelinatedArm("M14 myelinated +exact identity", stale_retirement=True,
                       reinforcement=True, exact_identity=True),
+        MyelinatedArm("M15 myelinated +indexed BM25", stale_retirement=True,
+                      reinforcement=True, exact_identity=True, bm25=True),
     ])
     return arms
 
@@ -900,6 +903,7 @@ ARM_ORDER = [
     "M12 myelinated +unbounded candidates",
     "M13 myelinated +supersession (auto-update off)",
     "M14 myelinated +exact identity",
+    "M15 myelinated +indexed BM25",
 ]
 
 
